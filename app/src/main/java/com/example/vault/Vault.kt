@@ -102,7 +102,7 @@ class Vault(ctx: Context) {
 
     fun setSort(m: Int) { sortMode = m; p.edit().putInt("sort", m).apply() }
     fun setTheme(m: Int) { themeMode = m; p.edit().putInt("theme", m).apply() }
-    fun setAutoplay(v: Boolean) { autoplay = v; p.edit().putBoolean("autoplay", v).apply() }
+    fun changeAutoplay(v: Boolean) { autoplay = v; p.edit().putBoolean("autoplay", v).apply() }
 
     // ---------- Import / delete ----------
 
