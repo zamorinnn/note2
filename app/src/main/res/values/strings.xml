@@ -1,0 +1,4 @@
+<resources>
+    <!-- Change this to anything boring, e.g. "Notes" or "Calculator" -->
+    <string name="app_name">Notes 2</string>
+</resources>
