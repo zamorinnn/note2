@@ -789,7 +789,7 @@ fun PlayerScreen(act: MainActivity, vault: Vault, start: Clip, onClose: () -> Un
                                 speedIdx = (speedIdx + 1) % speeds.size
                             }
                             Pill("Autoplay ${if (vault.autoplay) "on" else "off"}", selected = vault.autoplay, radius = 50.dp) {
-                                vault.setAutoplay(!vault.autoplay)
+                                vault.changeAutoplay(!vault.autoplay)
                             }
                             Pill("Loop", selected = loop, icon = Icons.Filled.Refresh, radius = 50.dp) { loop = !loop }
                         }
