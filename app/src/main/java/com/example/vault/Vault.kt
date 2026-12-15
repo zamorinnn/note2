@@ -32,6 +32,7 @@ object Session {
 class Vault(ctx: Context) {
     // App-private storage: invisible to Gallery, Google Photos, Files and every other app.
     private val dir = File(ctx.filesDir, "vault").apply { mkdirs() }
+    private val photoDir = File(ctx.filesDir, "photos").apply { mkdirs() }
     private val p = ctx.getSharedPreferences("vault_prefs", Context.MODE_PRIVATE)
 
     var clips by mutableStateOf(emptyList<Clip>())
@@ -45,6 +46,8 @@ class Vault(ctx: Context) {
     var sortMode by mutableStateOf(0)       // 0 newest, 1 oldest, 2 A-Z, 3 Z-A, 4 my order
         private set
     var autoplay by mutableStateOf(true)
+        private set
+    var photos by mutableStateOf(emptyList<File>())
         private set
 
     init {
@@ -61,6 +64,22 @@ class Vault(ctx: Context) {
             .filter { it.isFile && !it.name.endsWith(".part") }
             .sortedByDescending { it.lastModified() }
             .map { Clip(it) }
+        photos = (photoDir.listFiles() ?: emptyArray())
+            .filter { it.isFile && !it.name.endsWith(".part") }
+            .sortedByDescending { it.lastModified() }
+    }
+
+    /** Unique destination file inside the private vault (video) or private photo folder (image). */
+    fun targetFile(video: Boolean, name: String): File {
+        val d = if (video) dir else photoDir
+        var t = File(d, name)
+        if (t.exists()) t = File(d, "${System.currentTimeMillis()}_$name")
+        return t
+    }
+
+    fun deletePhoto(f: File) {
+        f.delete()
+        refresh()
     }
 
     // ---------- Sorting ----------
@@ -113,9 +132,9 @@ class Vault(ctx: Context) {
                 ?.use { if (it.moveToFirst()) it.getString(0) else null }
                 ?: "video_${System.currentTimeMillis()}.mp4"
             val safe = raw.replace(Regex("[\\\\/:*?\"<>|]"), "_")
-            var target = File(dir, safe)
-            if (target.exists()) target = File(dir, "${System.currentTimeMillis()}_$safe")
-            val tmp = File(dir, target.name + ".part")
+            val isImage = resolver.getType(uri)?.startsWith("image/") == true
+            val target = targetFile(!isImage, safe)
+            val tmp = File(target.parentFile, target.name + ".part")
             resolver.openInputStream(uri)!!.use { i -> tmp.outputStream().use { o -> i.copyTo(o) } }
             tmp.renameTo(target)
             if (deleteOriginal) {

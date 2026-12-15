@@ -9,7 +9,14 @@ import android.util.LruCache
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -254,11 +261,14 @@ fun App(act: MainActivity, vault: Vault) {
         } else {
             var current by remember { mutableStateOf<Clip?>(null) }
             var reordering by remember { mutableStateOf(false) }
+            var tab by remember { mutableStateOf(0) }   // 0 home, 1 browse, 2 photos
+            val browser = remember { BrowserState(act, vault) }
+            DisposableEffect(Unit) { onDispose { browser.destroy() } }
             val c = current
             when {
                 c != null -> PlayerScreen(act, vault, c) { current = null }
                 reordering -> ReorderScreen(vault) { reordering = false }
-                else -> LibraryScreen(act, vault, { current = it }, { reordering = true })
+                else -> LibraryScreen(act, vault, tab, { tab = it }, browser, { current = it }, { reordering = true })
             }
         }
     }
@@ -358,8 +368,12 @@ private fun Key(label: String, onClick: () -> Unit) {
 // ============================================================ library (home feed)
 
 @Composable
-fun LibraryScreen(act: MainActivity, vault: Vault, onOpen: (Clip) -> Unit, onReorder: () -> Unit) {
+fun LibraryScreen(
+    act: MainActivity, vault: Vault, tab: Int, onTab: (Int) -> Unit, browser: BrowserState,
+    onOpen: (Clip) -> Unit, onReorder: () -> Unit
+) {
     val ctx = LocalContext.current
+    BackHandler(enabled = tab != 0) { onTab(0) }
     val scope = rememberCoroutineScope()
     var query by remember { mutableStateOf("") }
     var searching by remember { mutableStateOf(false) }
@@ -386,7 +400,7 @@ fun LibraryScreen(act: MainActivity, vault: Vault, onOpen: (Clip) -> Unit, onReo
             Toast.makeText(ctx, "Imported $ok of ${uris.size}.$extra", Toast.LENGTH_LONG).show()
         }
     }
-    val startImport = { act.allowLeaving(); picker.launch(arrayOf("video/*")) }
+    val startImport = { act.allowLeaving(); picker.launch(arrayOf("video/*", "image/*")) }
 
     val sortNames = listOf("Newest first", "Oldest first", "Name A–Z", "Name Z–A", "My order")
     val shown = vault.sorted(vault.clips, vault.sortMode).filter { c ->
@@ -407,16 +421,20 @@ fun LibraryScreen(act: MainActivity, vault: Vault, onOpen: (Clip) -> Unit, onReo
                     indicatorColor = Color.Transparent
                 )
                 NavigationBarItem(
-                    selected = filter != 1, onClick = { filter = 0 }, colors = colors,
+                    selected = tab == 0, onClick = { onTab(0) }, colors = colors,
                     icon = { Icon(Icons.Filled.Home, null) }, label = { Text("Home", fontSize = 10.sp) }
                 )
                 NavigationBarItem(
-                    selected = filter == 1, onClick = { filter = 1 }, colors = colors,
-                    icon = { Icon(Icons.Filled.Favorite, null) }, label = { Text("Favorites", fontSize = 10.sp) }
+                    selected = tab == 1, onClick = { onTab(1) }, colors = colors,
+                    icon = { Icon(Icons.Filled.Search, null) }, label = { Text("Browse", fontSize = 10.sp) }
                 )
                 NavigationBarItem(
                     selected = false, onClick = { startImport() }, colors = colors,
                     icon = { Icon(Icons.Filled.AddCircle, null, tint = YT.text, modifier = Modifier.size(38.dp)) }
+                )
+                NavigationBarItem(
+                    selected = tab == 2, onClick = { onTab(2) }, colors = colors,
+                    icon = { Icon(Icons.Filled.Star, null) }, label = { Text("Photos", fontSize = 10.sp) }
                 )
                 NavigationBarItem(
                     selected = false, onClick = { showSettings = true }, colors = colors,
@@ -426,6 +444,10 @@ fun LibraryScreen(act: MainActivity, vault: Vault, onOpen: (Clip) -> Unit, onReo
         }
     ) { pad ->
         Column(Modifier.padding(pad)) {
+          when (tab) {
+            1 -> BrowserScreen(vault, browser)
+            2 -> PhotosScreen(vault)
+            else -> {
             // ---- top bar
             Row(Modifier.fillMaxWidth().height(56.dp).padding(horizontal = 4.dp), verticalAlignment = Alignment.CenterVertically) {
                 if (searching) {
@@ -484,6 +506,8 @@ fun LibraryScreen(act: MainActivity, vault: Vault, onOpen: (Clip) -> Unit, onReo
                     }
                 }
             }
+            }
+          }
         }
     }
 
@@ -628,7 +652,14 @@ fun PlayerScreen(act: MainActivity, vault: Vault, start: Clip, onClose: () -> Un
     var speedIdx by remember { mutableStateOf(1) }
     var loop by remember { mutableStateOf(false) }
     var flash by remember { mutableStateOf<Pair<Boolean, Long>?>(null) }
-    var pv by remember { mutableStateOf<PlayerView?>(null) }
+    var showControls by remember { mutableStateOf(true) }
+    var touch by remember { mutableStateOf(0) }
+    var dragging by remember { mutableStateOf(false) }
+    var dragFrac by remember { mutableStateOf<Float?>(null) }
+    var pos by remember { mutableStateOf(0L) }
+    var dur by remember { mutableStateOf(0L) }
+    var playing by remember { mutableStateOf(false) }
+    var ended by remember { mutableStateOf(false) }
     var deleteTarget by remember { mutableStateOf<Clip?>(null) }
     val speeds = remember { listOf(0.5f, 1f, 1.25f, 1.5f, 2f) }
     val player = remember { ExoPlayer.Builder(ctx).build() }
@@ -671,6 +702,26 @@ fun PlayerScreen(act: MainActivity, vault: Vault, start: Clip, onClose: () -> Un
     LaunchedEffect(loop) { player.repeatMode = if (loop) Player.REPEAT_MODE_ONE else Player.REPEAT_MODE_OFF }
     LaunchedEffect(Unit) { while (true) { delay(3000); if (player.isPlaying) save() } }
     LaunchedEffect(flash) { if (flash != null) { delay(600); flash = null } }
+    LaunchedEffect(Unit) {
+        while (true) {
+            try {
+                if (dragFrac == null) pos = player.currentPosition
+                dur = if (player.duration > 0) player.duration else 0L
+                ended = player.playbackState == Player.STATE_ENDED
+                playing = player.playWhenReady && !ended
+            } catch (e: Exception) {
+                // player already released
+            }
+            delay(200)
+        }
+    }
+    // Controls fade away by themselves 2.5 s after the last touch, only while playing.
+    LaunchedEffect(showControls, touch, playing, dragging) {
+        if (showControls && playing && !dragging) {
+            delay(2500)
+            showControls = false
+        }
+    }
     LaunchedEffect(landscape) {
         val c = WindowCompat.getInsetsController(act.window, view)
         if (landscape) {
@@ -706,59 +757,127 @@ fun PlayerScreen(act: MainActivity, vault: Vault, start: Clip, onClose: () -> Un
     }
 
     @Composable
-    fun TapZone(modifier: Modifier, right: Boolean) {
-        Box(
-            modifier.pointerInput(Unit) {
-                detectTapGestures(
-                    onTap = {
-                        pv?.let { if (it.isControllerFullyVisible) it.hideController() else it.showController() }
-                    },
-                    onDoubleTap = {
-                        val d = if (right) 10_000L else -10_000L
-                        val dur = if (player.duration > 0) player.duration else Long.MAX_VALUE
-                        player.seekTo((player.currentPosition + d).coerceIn(0L, dur))
-                        flash = Pair(right, System.currentTimeMillis())
-                    }
-                )
-            },
-            contentAlignment = Alignment.Center
-        ) {
-            if (flash?.first == right) {
-                Text(
-                    if (right) "+10 s" else "−10 s", color = Color.White, fontSize = 16.sp,
-                    modifier = Modifier.background(Color(0x66000000), RoundedCornerShape(20.dp))
-                        .padding(horizontal = 12.dp, vertical = 6.dp)
-                )
-            }
-        }
-    }
-
-    @Composable
     fun Video(modifier: Modifier) {
+        val alpha by animateFloatAsState(if (showControls) 1f else 0f, tween(150), label = "controls")
+        val df = dragFrac
+        val frac = (df ?: if (dur > 0) pos.toFloat() / dur else 0f).coerceIn(0f, 1f)
+        val shownPos = if (df != null) (df * dur).toLong() else pos
+        val sidePad = if (landscape) 24.dp else 0.dp
+
         Box(modifier.background(Color.Black)) {
             AndroidView(
                 factory = { c ->
                     PlayerView(c).also { v ->
                         v.player = player
-                        v.useController = true
-                        v.setShowNextButton(false)
-                        v.setShowPreviousButton(false)
-                        v.setFullscreenButtonClickListener { fs ->
-                            if (fs) {
-                                act.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                        v.useController = false          // we draw our own YouTube-style controls
+                        v.setShowBuffering(PlayerView.SHOW_BUFFERING_WHEN_PLAYING)
+                    }
+                },
+                modifier = Modifier.fillMaxSize()
+            )
+
+            // Tap = show/hide controls. Double-tap left or right half = back or forward 10 seconds.
+            Box(
+                Modifier.fillMaxSize().pointerInput(Unit) {
+                    detectTapGestures(
+                        onTap = { showControls = !showControls; touch++ },
+                        onDoubleTap = { off ->
+                            val right = off.x > size.width / 2f
+                            val d = if (right) 10_000L else -10_000L
+                            val total = if (player.duration > 0) player.duration else Long.MAX_VALUE
+                            player.seekTo((player.currentPosition + d).coerceIn(0L, total))
+                            flash = Pair(right, System.currentTimeMillis())
+                        }
+                    )
+                }
+            )
+            flash?.let { f ->
+                Box(Modifier.align(if (f.first) Alignment.CenterEnd else Alignment.CenterStart).padding(horizontal = 40.dp)) {
+                    Text(
+                        if (f.first) "+10 s" else "−10 s", color = Color.White, fontSize = 16.sp,
+                        modifier = Modifier.background(Color(0x66000000), RoundedCornerShape(20.dp))
+                            .padding(horizontal = 12.dp, vertical = 6.dp)
+                    )
+                }
+            }
+
+            // Thin red line along the bottom while the controls are hidden.
+            if (alpha < 1f) {
+                Box(
+                    Modifier.align(Alignment.BottomStart).fillMaxWidth(frac).height(2.dp)
+                        .alpha(1f - alpha).background(YtRed)
+                )
+            }
+
+            if (alpha > 0f) {
+                Box(Modifier.fillMaxSize().alpha(alpha)) {
+                    Box(Modifier.fillMaxSize().background(Color(0x55000000)))
+                    // top row: collapse arrow + speed
+                    Row(
+                        Modifier.align(Alignment.TopStart).fillMaxWidth().padding(horizontal = sidePad),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        IconButton(onClick = { if (landscape) exitFullscreen() else onClose() }) {
+                            Icon(Icons.Filled.KeyboardArrowDown, null, tint = Color.White, modifier = Modifier.size(30.dp))
+                        }
+                        Spacer(Modifier.weight(1f))
+                        Text(
+                            speeds[speedIdx].toString().removeSuffix(".0") + "x", color = Color.White, fontSize = 14.sp,
+                            modifier = Modifier.clip(RoundedCornerShape(16.dp))
+                                .clickable { speedIdx = (speedIdx + 1) % speeds.size; touch++ }
+                                .padding(horizontal = 12.dp, vertical = 8.dp)
+                        )
+                    }
+                    // centre play / pause
+                    Box(
+                        Modifier.align(Alignment.Center).size(60.dp).clip(CircleShape).background(Color(0x66000000))
+                            .clickable {
+                                if (ended) { player.seekTo(0L); player.play() }
+                                else if (playing) player.pause()
+                                else player.play()
+                                touch++
+                            },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        when {
+                            ended -> Icon(Icons.Filled.Refresh, null, tint = Color.White, modifier = Modifier.size(34.dp))
+                            playing -> PauseIcon()
+                            else -> Icon(Icons.Filled.PlayArrow, null, tint = Color.White, modifier = Modifier.size(40.dp))
+                        }
+                    }
+                    // bottom: time, fullscreen, thin seek bar on the very edge
+                    Column(Modifier.align(Alignment.BottomStart).fillMaxWidth()) {
+                        Row(
+                            Modifier.fillMaxWidth().padding(start = 12.dp + sidePad, end = 4.dp + sidePad),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("${fmt(shownPos)} / ${fmt(dur)}", color = Color.White, fontSize = 12.sp)
+                            Spacer(Modifier.weight(1f))
+                            IconButton(
+                                onClick = {
+                                    if (landscape) exitFullscreen()
+                                    else act.requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                                    touch++
+                                },
+                                modifier = Modifier.size(40.dp)
+                            ) { FullscreenIcon() }
+                        }
+                        SeekBar(frac = frac, active = df != null) { f, finished ->
+                            if (!finished) {
+                                dragging = true
+                                dragFrac = f
+                                touch++
                             } else {
-                                exitFullscreen()
+                                val target = (f * dur).toLong()
+                                player.seekTo(target)
+                                pos = target
+                                dragFrac = null
+                                dragging = false
+                                touch++
                             }
                         }
                     }
-                },
-                update = { if (pv !== it) pv = it },
-                modifier = Modifier.fillMaxSize()
-            )
-            TapZone(Modifier.align(Alignment.TopStart).fillMaxWidth(0.33f).fillMaxHeight(0.7f), false)
-            TapZone(Modifier.align(Alignment.TopEnd).fillMaxWidth(0.33f).fillMaxHeight(0.7f), true)
-            IconButton(onClick = { if (landscape) exitFullscreen() else onClose() }, modifier = Modifier.align(Alignment.TopStart)) {
-                Icon(Icons.Filled.KeyboardArrowDown, null, tint = Color.White)
+                }
             }
         }
     }
@@ -803,4 +922,68 @@ fun PlayerScreen(act: MainActivity, vault: Vault, start: Clip, onClose: () -> Un
         }
     }
     deleteTarget?.let { t -> ConfirmDelete(t, { vault.delete(t); deleteTarget = null }, { deleteTarget = null }) }
+}
+
+
+// ============================================================ player widgets
+
+/** Thin YouTube-style seek bar: red line, small round handle that grows while you drag. */
+@Composable
+fun SeekBar(frac: Float, active: Boolean, modifier: Modifier = Modifier, onSeek: (Float, Boolean) -> Unit) {
+    var last by remember { mutableStateOf(0f) }
+    Canvas(
+        modifier.fillMaxWidth().height(28.dp)
+            .pointerInput(Unit) {
+                detectTapGestures(onTap = { o ->
+                    val f = (o.x / size.width).coerceIn(0f, 1f)
+                    onSeek(f, false)
+                    onSeek(f, true)
+                })
+            }
+            .pointerInput(Unit) {
+                detectDragGestures(
+                    onDragStart = { o ->
+                        last = (o.x / size.width).coerceIn(0f, 1f)
+                        onSeek(last, false)
+                    },
+                    onDragEnd = { onSeek(last, true) },
+                    onDragCancel = { onSeek(last, true) }
+                ) { change, _ ->
+                    change.consume()
+                    last = (change.position.x / size.width).coerceIn(0f, 1f)
+                    onSeek(last, false)
+                }
+            }
+    ) {
+        val cy = size.height / 2f
+        val th = if (active) 5.dp.toPx() else 3.dp.toPx()
+        drawRect(color = Color(0x66FFFFFF), topLeft = Offset(0f, cy - th / 2f), size = Size(size.width, th))
+        drawRect(color = YtRed, topLeft = Offset(0f, cy - th / 2f), size = Size(size.width * frac, th))
+        val rad = if (active) 9.dp.toPx() else 6.dp.toPx()
+        drawCircle(color = YtRed, radius = rad, center = Offset((size.width * frac).coerceIn(rad, size.width - rad), cy))
+    }
+}
+
+@Composable
+fun PauseIcon() {
+    Canvas(Modifier.size(30.dp)) {
+        val w = size.width
+        val h = size.height
+        drawRect(color = Color.White, topLeft = Offset(w * 0.20f, h * 0.12f), size = Size(w * 0.22f, h * 0.76f))
+        drawRect(color = Color.White, topLeft = Offset(w * 0.58f, h * 0.12f), size = Size(w * 0.22f, h * 0.76f))
+    }
+}
+
+@Composable
+fun FullscreenIcon() {
+    Canvas(Modifier.size(20.dp)) {
+        val sd = size.width
+        val t = sd * 0.12f
+        val l = sd * 0.36f
+        val white = Color.White
+        drawRect(white, Offset(0f, 0f), Size(l, t)); drawRect(white, Offset(0f, 0f), Size(t, l))
+        drawRect(white, Offset(sd - l, 0f), Size(l, t)); drawRect(white, Offset(sd - t, 0f), Size(t, l))
+        drawRect(white, Offset(0f, sd - t), Size(l, t)); drawRect(white, Offset(0f, sd - l), Size(t, l))
+        drawRect(white, Offset(sd - l, sd - t), Size(l, t)); drawRect(white, Offset(sd - t, sd - l), Size(t, l))
+    }
 }
